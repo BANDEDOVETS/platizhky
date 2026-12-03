@@ -1,4 +1,4 @@
-const CACHE = 'platizhky-v2';
+const CACHE = 'platizhky-v3';
 const OCR_CACHE = 'platizhky-ocr-v1';
 const ASSETS = [
   './',
@@ -12,6 +12,8 @@ const ASSETS = [
   './js/demo.js',
   './js/receipt.js',
   './js/ocr.js',
+  './js/ocr-preprocess.js',
+  './js/subscriptions.js',
   './js/stats.js',
   './js/vendor/tesseract.esm.min.js',
   './js/vendor/worker.min.js',

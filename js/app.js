@@ -3,6 +3,7 @@ import { buildICS, icsStamp } from './ics.js';
 import { buildDemo } from './demo.js';
 import { compressImage, readClipboardImage, recognizeImage } from './ocr.js';
 import { parseCaptureHash, parseReceipt, rankItems } from './receipt.js';
+import { looksLikeSubscriptionList, matchSubscriptionItem, parseAppStoreSubscriptions } from './subscriptions.js';
 import { alignAnchor, buildStats, shiftAnchor } from './stats.js';
 import {
   COLOR_PRESETS,
@@ -33,7 +34,7 @@ import {
 } from './model.js';
 import { loadState, saveState } from './store.js';
 
-const VERSION = '1.0.0';
+const VERSION = '1.1.0';
 const TEXT_FIELDS = ['name', 'amount', 'consequence', 'paymentMethod', 'payUrl', 'notes', 'aliases', 'customName'];
 
 const state = {
@@ -340,6 +341,7 @@ function emptyHome() {
   return `<div class="empty">${icons.empty}<h2>${esc(tr('home.emptyTitle'))}</h2><p>${esc(tr('home.emptyBody'))}</p></div>
     <div class="stack">
       <button type="button" class="btn-block" data-action="add">${esc(tr('home.emptyAdd'))}</button>
+      <button type="button" class="btn-secondary" data-action="import-subs">${esc(tr('subs.import'))}</button>
       <button type="button" class="btn-secondary" data-action="ask-demo">${esc(tr('home.emptyDemo'))}</button>
     </div>`;
 }
@@ -716,6 +718,7 @@ function settingsView() {
       ${nav('import-json', tr('settings.importJson'))}
       ${nav('export-ics', tr('settings.exportIcs'))}
       ${nav('add-receipt', tr('settings.addReceipt'))}
+      ${nav('import-subs', tr('settings.importSubs'))}
       ${nav('ask-demo', tr('settings.demo'))}
       ${nav('ask-clear', tr('settings.clear'), 'danger')}
     </div>
@@ -758,6 +761,7 @@ function sheetBody() {
   if (sheet.type === 'edit') return editSheet();
   if (sheet.type === 'pay') return paySheet();
   if (sheet.type === 'category') return categorySheet();
+  if (sheet.type === 'subs') return subsSheet();
   if (sheet.type === 'capture') return captureSheet();
   return '';
 }
@@ -822,7 +826,9 @@ function editSheet() {
     ? `<button type="button" class="nav-row accent" data-action="draft-resume">${esc(tr('action.resume'))}</button>`
     : `<div class="switch-row"><div><div class="cell-title">${esc(tr('editor.active'))}</div><p>${esc(tr('editor.activeHint'))}</p></div>
         <button type="button" class="switch" role="switch" aria-label="${esc(tr('editor.active'))}" aria-checked="${draft.status === 'active'}" data-action="toggle-active"></button></div>`;
+  const importBtn = draft.id ? '' : `<div class="stack"><button type="button" class="btn-secondary" data-action="import-subs">${esc(tr('subs.import'))}</button></div>`;
   return `${sheetHead(draft.id ? tr('editor.edit') : tr('editor.new'), 'cancel')}
+    ${importBtn}
     <form class="sheet-body" id="editor-form" data-form="editor">
       <div class="group">
         ${field(tr('editor.name'), `<input id="field-name" data-bind="name" maxlength="80" autocomplete="off" placeholder="${esc(tr('editor.namePh'))}" value="${esc(draft.name)}">`)}
@@ -954,7 +960,226 @@ function activeChoices() {
   return state.items.filter((item) => item.status !== 'done');
 }
 
+
+function rowsFromSubscriptions(text) {
+  return parseAppStoreSubscriptions(text, state.today).map((entry, index) => {
+    const match = matchSubscriptionItem(state.items, entry);
+    return {
+      key: `row-${index}`,
+      included: true,
+      name: entry.name,
+      plan: entry.plan,
+      amount: amountToField(entry.amount),
+      currency: ['UAH', 'USD', 'EUR'].includes(entry.currency) ? entry.currency : 'USD',
+      nextDue: entry.nextDue,
+      recurrenceType: entry.period,
+      renewing: entry.renewing,
+      itemId: match?.item.id || '',
+      mode: match ? 'update' : 'new',
+      matchName: match?.item.name || '',
+    };
+  });
+}
+
+function openSubsSheet({ text = '', receipt = null, runOcr = false } = {}) {
+  const rows = rowsFromSubscriptions(text);
+  openSheet({
+    type: 'subs',
+    text,
+    receipt: normalizeReceipt(receipt),
+    rows,
+    ocr: runOcr ? 'run' : '',
+    error: !runOcr && !rows.length ? tr('subs.empty') : '',
+  }, rows.length ? 'sub-name-0' : '');
+  if (runOcr && receipt) recognizeSubs(receipt);
+}
+
+async function recognizeSubs(receipt) {
+  const mark = state.sheet;
+  try {
+    const text = await recognizeImage(receipt, (message) => {
+      const node = document.getElementById('ocr-status');
+      if (node && message?.status) node.textContent = tr('subs.ocr');
+    });
+    if (state.sheet !== mark || mark.type !== 'subs') return;
+    mark.text = text;
+    mark.rows = rowsFromSubscriptions(text);
+    mark.ocr = text.trim() ? 'done' : 'fail';
+    mark.error = mark.rows.length ? '' : tr('subs.empty');
+  } catch {
+    if (state.sheet !== mark) return;
+    mark.ocr = 'fail';
+    if (!mark.rows.length) mark.error = tr('receipt.ocrFail');
+  }
+  if (state.sheet === mark) render();
+}
+
+function subField(index, bind, control) {
+  return control.replace('<input', `<input data-sub-index="${index}"`).replace('<select', `<select data-sub-index="${index}"`);
+}
+
+function subsSheet() {
+  const sheet = state.sheet;
+  const preview = sheet.receipt ? `<img class="receipt-preview" alt="" src="${esc(sheet.receipt)}">` : '';
+  const status = sheet.ocr === 'run'
+    ? `<p class="footnote" id="ocr-status">${esc(tr('subs.ocr'))}</p>`
+    : sheet.ocr === 'fail' && !sheet.rows.length
+      ? `<p class="footnote">${esc(tr('receipt.ocrFail'))}</p>`
+      : '';
+  const items = state.items.filter((item) => item.status !== 'done');
+  const cards = sheet.rows.map((row, index) => {
+    const off = row.included ? '' : ' is-off';
+    const options = [`<option value=""${row.mode === 'new' ? ' selected' : ''}>${esc(tr('subs.addNew'))}</option>`]
+      .concat(items.map((item) => `<option value="${esc(item.id)}"${row.mode === 'update' && row.itemId === item.id ? ' selected' : ''}>${esc(tr('subs.updateExisting', { name: item.name }))}</option>`))
+      .join('');
+    const hint = row.mode === 'update' && row.matchName
+      ? `<p class="footnote">${esc(tr('subs.match', { name: row.matchName }))}</p>`
+      : `<p class="footnote">${esc(tr('subs.unmatched'))}</p>`;
+    const schedule = segmentForSub(index, 'recurrenceType', [
+      ['monthly', tr('editor.monthly')],
+      ['yearly', tr('editor.yearly')],
+      ['once', tr('editor.once')],
+    ], row.recurrenceType);
+    const currency = segmentForSub(index, 'currency', [['UAH', '₴'], ['USD', '$'], ['EUR', '€']], row.currency);
+    const dateLabel = row.renewing === false || row.recurrenceType === 'once' ? tr('subs.expires') : tr('subs.renews');
+    return `<article class="sub-card${off}">
+      <div class="sub-card-head">
+        <button type="button" class="sub-check" data-action="sub-toggle" data-index="${index}" role="checkbox" aria-checked="${row.included}" aria-label="${esc(tr('subs.include'))}">${icons.check}</button>
+        <span class="cell-title grow">${esc(row.name || tr('subs.unmatched'))}</span>
+      </div>
+      <div class="group">
+        ${field(tr('editor.name'), subField(index, 'name', `<input id="sub-name-${index}" data-bind="name" maxlength="80" autocomplete="off" value="${esc(row.name)}">`))}
+        ${row.plan ? field(tr('subs.plan'), subField(index, 'plan', `<input data-bind="plan" maxlength="120" autocomplete="off" value="${esc(row.plan)}">`)) : ''}
+        ${field(tr('editor.amount'), subField(index, 'amount', `<input data-bind="amount" inputmode="decimal" autocomplete="off" value="${esc(row.amount)}">`))}
+        ${field(tr('editor.currency'), currency)}
+        ${field(dateLabel, subField(index, 'nextDue', `<input data-bind="nextDue" type="date" value="${esc(row.nextDue)}">`))}
+        ${field(tr('editor.schedule'), schedule)}
+        ${field(tr('subs.mode'), subField(index, 'itemId', `<select data-bind="itemId">${options}</select>`))}
+      </div>
+      ${hint}
+    </article>`;
+  }).join('');
+  const empty = !sheet.rows.length && sheet.ocr !== 'run' ? `<p class="footnote">${esc(sheet.error || tr('subs.empty'))}</p>` : '';
+  const excerpt = sheet.text && !sheet.rows.length
+    ? `<p class="footnote"><span class="lbl">${esc(tr('receipt.excerpt'))}</span><br>${esc(sheet.text.replace(/\\s+/g, ' ').slice(0, 240))}</p>`
+    : '';
+  const selected = sheet.rows.filter((row) => row.included).length;
+  const foot = selected
+    ? `<div class="sheet-foot"><button type="submit" class="btn-block" form="subs-form">${esc(tr('subs.importAction'))} · ${selected}</button></div>`
+    : '';
+  return `${sheetHead(tr('subs.title'), 'cancel')}
+    <form class="sheet-body" id="subs-form" data-form="subs">
+      ${preview}
+      ${status}
+      <p class="footnote">${esc(tr('subs.reviewHint'))}</p>
+      ${cards}${empty}${excerpt}
+      <div class="stack">
+        <button type="button" class="btn-secondary" data-action="attach-subs">${esc(tr('receipt.attach'))}</button>
+        <button type="button" class="btn-secondary" data-action="paste-receipt">${esc(tr('receipt.paste'))}</button>
+      </div>
+      <p class="err" id="form-error" role="alert"${sheet.error && sheet.rows.length ? '' : ' hidden'}>${esc(sheet.error || '')}</p>
+    </form>
+    ${foot}`;
+}
+
+function segmentForSub(index, field, options, current) {
+  const buttons = options.map(([value, text]) => `<button type="button" data-action="sub-segment" data-index="${index}" data-field="${field}" data-value="${value}" aria-pressed="${current === value}">${esc(text)}</button>`).join('');
+  return `<div class="segment" role="group">${buttons}</div>`;
+}
+
+async function saveSubs() {
+  const sheet = state.sheet;
+  if (!sheet || sheet.type !== 'subs' || busy) return;
+  const rows = sheet.rows.filter((row) => row.included);
+  if (!rows.length) {
+    sheet.error = tr('subs.noneSelected');
+    render();
+    return;
+  }
+  for (const row of rows) {
+    if (!row.name.trim()) {
+      sheet.error = tr('editor.errName');
+      render();
+      return;
+    }
+    if (parseAmount(row.amount) == null) {
+      sheet.error = tr('editor.errAmount');
+      render();
+      return;
+    }
+    if (!isValidDate(row.nextDue)) {
+      sheet.error = tr('editor.errDate');
+      render();
+      return;
+    }
+  }
+  const now = new Date().toISOString();
+  const fallbackCat = state.categories.some((category) => category.id === 'sub') ? 'sub' : (state.categories[0]?.id || 'other');
+  let added = 0;
+  let updated = 0;
+  for (const row of rows) {
+    const amount = parseAmount(row.amount);
+    const due = parseDateParts(row.nextDue);
+    const type = ['monthly', 'yearly', 'once'].includes(row.recurrenceType) ? row.recurrenceType : 'monthly';
+    const recurrence = type === 'yearly'
+      ? { type: 'yearly', dayOfMonth: due.d, month: due.m, day: due.d, every: 1, unit: 'months' }
+      : type === 'once'
+        ? { type: 'once', dayOfMonth: due.d, month: due.m, day: due.d, every: 1, unit: 'days' }
+        : { type: 'monthly', dayOfMonth: due.d, month: due.m, day: due.d, every: 1, unit: 'months' };
+    const currency = ['UAH', 'USD', 'EUR'].includes(row.currency) ? row.currency : 'USD';
+    const existing = row.mode === 'update' && row.itemId
+      ? state.items.find((item) => item.id === row.itemId)
+      : null;
+    const payload = {
+      name: row.name.trim().slice(0, 80),
+      amount,
+      currency,
+      categoryId: existing?.categoryId && existing.categoryId !== 'other' ? existing.categoryId : fallbackCat,
+      amountType: 'fixed',
+      recurrence,
+      nextDue: row.nextDue,
+      notes: (existing?.notes || row.plan || '').slice(0, 1000),
+      aliases: (existing?.aliases || row.plan || '').slice(0, 200),
+      paymentMethod: (existing?.paymentMethod || tr('subs.method')).slice(0, 80),
+      updatedAt: now,
+    };
+    if (existing) {
+      Object.assign(existing, payload);
+      updated += 1;
+    } else {
+      state.items.push({
+        ...payload,
+        id: uid(),
+        consequence: '',
+        payUrl: '',
+        status: 'active',
+        createdAt: now,
+      });
+      added += 1;
+    }
+  }
+  busy = true;
+  const saved = await persist();
+  busy = false;
+  if (!saved) return;
+  state.sheet = null;
+  state.tab = 'home';
+  state.resetScroll = true;
+  if (location.hash && location.hash.startsWith('#/capture')) history.replaceState(null, '', '#home');
+  const toast = added && updated
+    ? tr('subs.saved', { added, updated })
+    : updated
+      ? tr('subs.savedUpdated', { updated })
+      : tr('subs.savedAdded', { added });
+  showToast(toast);
+  render();
+}
+
 function openCapture({ text = '', amount = '', currency = '', receipt = null, runOcr = false } = {}) {
+  if (looksLikeSubscriptionList(text)) {
+    openSubsSheet({ text, receipt, runOcr: false });
+    return;
+  }
   const parsed = parseReceipt(text, { amount, currency });
   const ranked = rankItems(state.items, text, parsed, state.today);
   const best = ranked[0];
@@ -983,6 +1208,10 @@ async function recognizeCapture(receipt) {
       if (node && message?.status) node.textContent = tr('receipt.ocr');
     });
     if (state.sheet !== mark || mark.type !== 'capture') return;
+    if (looksLikeSubscriptionList(text)) {
+      openSubsSheet({ text, receipt: mark.receipt, runOcr: false });
+      return;
+    }
     const parsed = parseReceipt(text);
     mark.text = text;
     mark.ocr = text.trim() ? 'done' : 'fail';
@@ -1121,6 +1350,10 @@ async function useReceiptFile(file) {
     }
     return;
   }
+  if (state.receiptMode === 'subs' || state.sheet?.type === 'subs') {
+    openSubsSheet({ text: state.sheet?.type === 'subs' ? state.sheet.text : '', receipt: data, runOcr: true });
+    return;
+  }
   if (state.sheet?.type === 'capture' && state.receiptMode === 'capture') {
     state.sheet.receipt = data;
     const shouldRead = !state.sheet.text;
@@ -1136,13 +1369,13 @@ async function pasteReceipt() {
   const result = await readClipboardImage();
   if (!result.ok) {
     const key = result.reason === 'empty' ? 'receipt.pasteEmpty' : result.reason === 'denied' ? 'receipt.pasteDenied' : 'receipt.pasteUnsupported';
-    if (state.sheet?.type === 'capture') {
+    if (state.sheet?.type === 'capture' || state.sheet?.type === 'subs') {
       state.sheet.error = tr(key);
       render();
     } else showToast(tr(key));
     return;
   }
-  state.receiptMode = state.sheet?.type === 'capture' ? 'capture' : 'new';
+  state.receiptMode = state.sheet?.type === 'subs' ? 'subs' : state.sheet?.type === 'capture' ? 'capture' : 'new';
   await useReceiptFile(result.blob);
 }
 
@@ -1781,6 +2014,26 @@ async function onClick(event) {
     });
     return;
   }
+  if (action === 'import-subs' || action === 'attach-subs') {
+    pickReceipt('subs');
+    return;
+  }
+  if (action === 'sub-toggle') {
+    const row = state.sheet?.type === 'subs' ? state.sheet.rows[Number(element.dataset.index)] : null;
+    if (!row) return;
+    row.included = !row.included;
+    state.sheet.error = '';
+    render();
+    return;
+  }
+  if (action === 'sub-segment') {
+    const row = state.sheet?.type === 'subs' ? state.sheet.rows[Number(element.dataset.index)] : null;
+    if (!row) return;
+    row[element.dataset.field] = element.dataset.value;
+    state.sheet.error = '';
+    render();
+    return;
+  }
   if (action === 'add-receipt') {
     pickReceipt('new');
     return;
@@ -1815,6 +2068,13 @@ function onInput(event) {
     state.sheet.error = '';
     return;
   }
+  if (state.sheet?.type === 'subs' && element.dataset.subIndex != null) {
+    const row = state.sheet.rows[Number(element.dataset.subIndex)];
+    if (!row || !bind) return;
+    row[bind] = element.value;
+    state.sheet.error = '';
+    return;
+  }
   if (state.sheet?.draft && TEXT_FIELDS.includes(bind)) {
     state.sheet.draft[bind] = element.value;
     state.sheet.draft.error = '';
@@ -1838,6 +2098,21 @@ function onChange(event) {
     render();
     return;
   }
+  if (state.sheet?.type === 'subs' && element.dataset.subIndex != null) {
+    const row = state.sheet.rows[Number(element.dataset.subIndex)];
+    if (!row || !bind) return;
+    if (bind === 'itemId') {
+      row.itemId = element.value;
+      row.mode = element.value ? 'update' : 'new';
+      const item = state.items.find((entry) => entry.id === element.value);
+      row.matchName = item?.name || '';
+    } else {
+      row[bind] = element.value;
+    }
+    state.sheet.error = '';
+    render();
+    return;
+  }
   if (state.sheet?.draft) onDraftChange(bind, element.value);
 }
 
@@ -1848,6 +2123,7 @@ function onSubmit(event) {
   if (form === 'pay') savePayment();
   if (form === 'category') saveCategory();
   if (form === 'capture') saveCapture();
+  if (form === 'subs') saveSubs();
 }
 
 async function onImport(event) {
